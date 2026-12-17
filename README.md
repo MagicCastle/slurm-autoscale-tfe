@@ -1,7 +1,7 @@
-# slurm-autoscale-tfe
+# slurm-autoscaler
 
 Python package to handle Slurm resume and suspend in a Magic Castle environment
-via Terraform Cloud API.
+via a cloud backend API (Terraform Cloud or GitLab).
 
 ## Install
 
