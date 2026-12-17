@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Main module providing Slurm autoscaling functions with Terraform Cloud"""
+"""Main module providing Slurm autoscaling functions with Terraform Cloud or GitLab"""
 import json
 import logging
 import sys
@@ -13,9 +13,10 @@ from filelock import FileLock
 from hostlist import expand_hostlist
 from requests.exceptions import RequestException
 
+from .gitlab import GitLabClient, GITLAB_TOKEN_PREFIXES
 from .tfe import TFEClient
 
-POOL_VAR = environ.get("TFE_POOL_VAR", "pool")
+POOL_VAR = environ.get("AUTOSCALER_POOL_VAR", "pool")
 LOG_LEVEL = environ.get("AUTOSCALE_TFE_LOG_LEVEL", "INFO")
 
 logging.basicConfig(
@@ -132,8 +133,8 @@ def suspend_cloud_scaling(hostlist, comment, duration="5:00"):
 
 
 def resume(hostlist=sys.argv[-1]):
-    """Issue a request to Terraform cloud to power up the instances listed in
-    hostlist.
+    """Issue a request to the cloud backend to power up the instances listed
+    in hostlist.
     """
     try:
         main(Commands.RESUME, frozenset.union, hostlist)
@@ -150,8 +151,8 @@ def resume(hostlist=sys.argv[-1]):
 
 
 def suspend(hostlist=sys.argv[-1]):
-    """Issue a request to Terraform cloud to power down the instances listed in
-    hostlist.
+    """Issue a request to the cloud backend to power down the instances listed
+    in hostlist.
     """
     try:
         main(Commands.SUSPEND, frozenset.difference, hostlist)
@@ -167,8 +168,8 @@ def suspend(hostlist=sys.argv[-1]):
 
 
 def resume_fail(hostlist=sys.argv[-1]):
-    """Issue a request to Terraform cloud to power down the instances listed in
-    hostlist.
+    """Issue a request to the cloud backend to power down the instances listed
+    in hostlist.
     """
     try:
         main(Commands.RESUME_FAIL, frozenset.difference, hostlist)
@@ -183,53 +184,59 @@ def resume_fail(hostlist=sys.argv[-1]):
     return 0
 
 
-def create_tfe_client():
-    """Return a TFE client object using environment variables for authentication"""
-    if "TFE_TOKEN" not in environ:
-        raise AutoscaleException(
-            f"{sys.argv[0]} requires environment variable TFE_TOKEN"
-        )
-    if "TFE_WORKSPACE" not in environ:
-        raise AutoscaleException(
-            f"{sys.argv[0]} requires environment variable TFE_WORKSPACE"
-        )
+def create_client():
+    """Return the cloud client object configured through the environment.
 
-    return TFEClient(
-        token=environ["TFE_TOKEN"],
-        workspace=environ["TFE_WORKSPACE"],
-    )
+    Both backends are configured through AUTOSCALER_TOKEN and
+    AUTOSCALER_WORKSPACE, the workspace being the Terraform Cloud workspace
+    name or the GitLab project id. The backend is picked from the prefix of
+    the token.
+    """
+    for var in ("AUTOSCALER_TOKEN", "AUTOSCALER_WORKSPACE"):
+        if var not in environ:
+            raise AutoscaleException(
+                f"{sys.argv[0]} requires environment variable {var}"
+            )
+
+    token = environ["AUTOSCALER_TOKEN"]
+    workspace = environ["AUTOSCALER_WORKSPACE"]
+
+    if token.startswith(GITLAB_TOKEN_PREFIXES):
+        return GitLabClient(token=token, workspace=workspace)
+
+    return TFEClient(token=token, workspace=workspace)
 
 
-def get_pool_from_tfe(tfe_client):
-    """Retrieve id and content of POOL variable from Terraform cloud"""
+def get_pool(client):
+    """Retrieve id and content of the POOL variable from the cloud backend"""
     try:
-        tfe_var = tfe_client.fetch_variable(POOL_VAR)
+        var = client.fetch_variable(POOL_VAR)
     except RequestException as exc:
         raise AutoscaleException(
-            f"Connection to Terraform cloud failed while fetching the pool variable: {exc}"
+            f"Connection to the cloud backend failed while fetching the pool variable: {exc}"
         ) from exc
     except (ValueError, KeyError) as exc:
         raise AutoscaleException(
-            f"Invalid response while reading pool variable from Terraform cloud: {exc}"
+            f"Invalid response while reading pool variable: {exc}"
         ) from exc
 
-    if tfe_var is None:
+    if var is None:
         raise AutoscaleException(
-            f'"{POOL_VAR}" variable not found in TFE workspace "{environ["TFE_WORKSPACE"]}"'
+            f'"{POOL_VAR}" variable not found in {client.describe()}'
         )
 
-    if isinstance(tfe_var["value"], list):
-        return tfe_var["id"], frozenset(tfe_var["value"])
+    if isinstance(var["value"], list):
+        return var["id"], frozenset(var["value"])
 
-    # When the pool variable was incorrectly initialized in the workspace,
-    # we avoid a catastrophe by ignoring the value and returning an empty set.
-    return tfe_var["id"], frozenset()
+    # When the pool variable was incorrectly initialized, we avoid a
+    # catastrophe by ignoring the value and returning an empty set.
+    return var["id"], frozenset()
 
 
-def get_instances_from_tfe(tfe_resources, hosts):
-    """Return resource addresses from Terraform cloud that match hosts list."""
+def get_instances(resources, hosts):
+    """Return resource addresses that match hosts list."""
     instances = []
-    for resource in tfe_resources:
+    for resource in resources:
         if (
             resource["attributes"]["provider-type"] in INSTANCE_TYPES
             and resource["attributes"]["name-index"] in hosts
@@ -238,10 +245,10 @@ def get_instances_from_tfe(tfe_resources, hosts):
     return frozenset(instances)
 
 
-def get_provisioners_from_tfe(tfe_resources):
+def get_provisioners(resources):
     """Return the provisioner resource address"""
     provisioners = []
-    for resource in tfe_resources:
+    for resource in resources:
         if resource["attributes"]["provider-type"] == "terraform_data":
             address = resource["attributes"]["address"].split(".")
             if len(address) >= 3 and address[1] == "provision":
@@ -250,13 +257,13 @@ def get_provisioners_from_tfe(tfe_resources):
     return frozenset(provisioners)
 
 
-def check_workspace_lock(tfe_client, max_run_time=300):
+def check_workspace_lock(client, max_run_time=300):
     """Check if the workspace is currently locked by a user or if it has been
     locked by a single run for more than max_run_time. In which case, there is
     little hope of this run executing on time, so we give up.
     """
     try:
-        workspace_lock = tfe_client.get_workspace_lock()
+        workspace_lock = client.get_workspace_lock()
     except RequestException as exc:
         raise AutoscaleException(
             f"Could not retrieve workspace lock status, giving up scaling. {exc}"
@@ -271,12 +278,12 @@ def check_workspace_lock(tfe_client, max_run_time=300):
 
     if workspace_lock.type != "runs":
         raise AutoscaleException(
-            f"TFE {workspace_lock.id} locked the workspace, cannot scale."
+            f"{workspace_lock.type} {workspace_lock.id} locked the workspace, cannot scale."
         )
 
     if (datetime.now(tz=timezone.utc) - workspace_lock.last_update).total_seconds() > max_run_time:
         raise AutoscaleException(
-            f"TFE workspace has been locked for more than "
+            f"Workspace has been locked for more than "
             f"{max_run_time}s by {workspace_lock.id}, giving up scaling."
         )
 
@@ -297,40 +304,40 @@ def get_slurmctld_state_location():
 
 
 def main(command, set_op, hostlist):
-    """Issue a request to Terraform cloud to modify the pool variable of the
-    workspace indicated by TFE_WORKSPACE environment variable using the operation
-    provided as set_op and the hostnames provided in hostlist.
+    """Issue a request to the cloud backend to modify the pool variable using
+    the operation provided as set_op and the hostnames provided in hostlist,
+    then apply the change.
     """
     hosts = frozenset(expand_hostlist(hostlist))
-    tfe_client = create_tfe_client()
+    client = create_client()
     lock_path = path.join(get_slurmctld_state_location(), "autoscale_tfe_pool.lock")
     with FileLock(lock_path):
-        check_workspace_lock(tfe_client, max_run_time=300)
-        var_id, tfe_pool = get_pool_from_tfe(tfe_client)
-        next_pool = set_op(tfe_pool, hosts)
-        if tfe_pool != next_pool:
+        check_workspace_lock(client, max_run_time=300)
+        var_id, pool = get_pool(client)
+        next_pool = set_op(pool, hosts)
+        if pool != next_pool:
             try:
-                tfe_client.update_variable(var_id, list(next_pool))
+                client.update_variable(var_id, list(next_pool))
             except RequestException as exc:
                 raise AutoscaleException(
-                    f"TFE request failed while updating the pool variable: {exc}"
+                    f"Request to the cloud backend failed while updating the pool variable: {exc}"
                 ) from exc
         else:
             logging.warning(
-                '%s %s: TFE pool variable value is unchanged',
+                '%s %s: pool variable value is unchanged',
                 command.value,
                 hostlist,
             )
 
         try:
-            tfe_resources = tfe_client.fetch_resources()
+            resources = client.fetch_resources()
         except RequestException as exc:
             raise AutoscaleException(
-                f"TFE request failed while fetching resources: {exc}"
+                f"Request to the cloud backend failed while fetching resources: {exc}"
             ) from exc
         except (ValueError, KeyError) as exc:
             raise AutoscaleException(
-                f"Invalid response while reading resources from Terraform cloud: {exc}"
+                f"Invalid response while reading resources: {exc}"
             ) from exc
 
         try:
@@ -339,28 +346,28 @@ def main(command, set_op, hostlist):
             # requested instances can be created even if some requested instances
             # already exist.
             if command in (Commands.SUSPEND, Commands.RESUME_FAIL):
-                instances = get_instances_from_tfe(tfe_resources, hosts)
+                instances = get_instances(resources, hosts)
             else:
                 instances = frozenset()
-            provisioners = get_provisioners_from_tfe(tfe_resources)
+            provisioners = get_provisioners(resources)
         except KeyError as exc:
             raise AutoscaleException(
-                "Resource response from Terraform Cloud mismatches what's expected."
+                "Resource response mismatches what's expected."
             ) from exc
 
         try:
-            run_id = tfe_client.apply(
+            run_id = client.apply(
                 f"Slurm {command.value} {hostlist}".strip(),
                 targets=list(instances | provisioners),
                 variables=[{"key" : POOL_VAR, "value": json.dumps(list(next_pool))}]
             )
         except RequestException as exc:
             raise AutoscaleException(
-                f"TFE request failed while submitting the run: {exc}"
+                f"Request to the cloud backend failed while submitting the run: {exc}"
             ) from exc
         except (ValueError, KeyError) as exc:
             raise AutoscaleException(
-                f"Invalid response while submitting the run to Terraform cloud {exc}"
+                f"Invalid response while submitting the run: {exc}"
             ) from exc
         logging.info("%s %s (%s)", command.value, hostlist, run_id)
 
