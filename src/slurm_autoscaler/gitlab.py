@@ -44,7 +44,7 @@ class GitLabClient(CloudClient):
         as id and the parsed variable content as value, or None when the
         variable does not exist.
         """
-        url = "/".join((self.project_api, "variables", var_name))
+        url = "/".join((self.project_api, "variables", f"TF_VAR_{var_name}"))
         try:
             resp = self.get(url)
         except HTTPError as exc:
@@ -81,13 +81,14 @@ class GitLabClient(CloudClient):
 
     # pylint: disable=unused-argument
     def apply(self, message, targets, variables):
-        """Trigger a pipeline on the project ref with the variables provided
-        and return the id of the triggered pipeline. The message and the
-        targets have no equivalent in GitLab and are ignored.
+        """Trigger a pipeline on the project ref and return the id of the
+        triggered pipeline. The message, the targets and the variables have
+        no equivalent in GitLab and are ignored: variables are set as CI/CD
+        variables through update_variable and are picked up by the pipeline
+        when it runs.
         """
         pipeline_data = {
             "ref": self.ref,
-            "variables": variables,
         }
         url = "/".join((self.project_api, "pipeline"))
         resp = self.post(url, json=pipeline_data)
