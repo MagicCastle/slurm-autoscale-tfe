@@ -1,35 +1,21 @@
 """Module providing the class to interact with Terraform Cloud API"""
 
-from os import environ
 from json import dumps, loads
-from collections import namedtuple
 from datetime import datetime, timezone
 
 from urllib.parse import urljoin
-from urllib3.util import Retry
 
-from requests import Session
-from requests.adapters import HTTPAdapter
+from .client import CloudClient, WorkspaceLock, resolve_api_url, PROXY_URL
 
 
-PROXY_URL = environ.get("TFE_PROXY_URL")
-if PROXY_URL and PROXY_URL[-1] != '/':
-    # PROXY_URL needs to ends with a '/' for urljoin to work properly
-    PROXY_URL = PROXY_URL + '/'
-
-TFE_API_URL = environ.get("TFE_API_URL", "https://app.terraform.io/api/v2/")
-if TFE_API_URL and TFE_API_URL[-1] != '/':
-    # TFE_API_URL needs to ends with a '/' for urljoin to work properly
-    TFE_API_URL = TFE_API_URL + '/'
+TFE_API_URL = resolve_api_url("https://app.terraform.io/api/v2/")
 
 WORKSPACE_API = urljoin(TFE_API_URL, "workspaces")
 RUNS_API = urljoin(TFE_API_URL, "runs")
 API_CONTENT = "application/vnd.api+json"
 
-WorkspaceLock = namedtuple("WorkspaceLock", ["locked", "type", "id", "last_update"])
 
-
-class TFEClient:
+class TFEClient(CloudClient):
     """TFEClient provides functions to:
     - retrieve a Terraform Cloud variable content
     - update a Terraform cloud variable content
@@ -37,56 +23,12 @@ class TFEClient:
     """
 
     def __init__(self, token, workspace, nretries=5, timeout=5):
-        self.workspace = workspace
-        self.session = Session()
+        super().__init__(
+            TFE_API_URL, workspace, PROXY_URL, nretries=nretries, timeout=timeout
+        )
         self.session.headers["Accept"] = API_CONTENT
         self.session.headers["Content-Type"] = API_CONTENT
         self.session.headers["Authorization"] = f"Bearer {token}"
-        self.timeout = timeout
-        self.session.mount(
-            "https://",
-            HTTPAdapter(
-                max_retries=Retry(
-                    total=nretries,
-                    backoff_factor=0.1,
-                    allowed_methods={"GET", "PATCH", "POST"},
-                )
-            ),
-        )
-
-    def _overwrite_proxy_url(self, url):
-        if PROXY_URL is not None:
-            url = urljoin(PROXY_URL, url.removeprefix(TFE_API_URL))
-        return url
-
-    def get(self, url):
-        """Use the predefined request self.session to make a GET request"""
-        url = self._overwrite_proxy_url(url)
-        resp = self.session.get(url, timeout=self.timeout)
-        resp.raise_for_status()
-        return resp
-
-    def patch(self, url, json):
-        """Use the predefined request self.session to make a PATCH request"""
-        url = self._overwrite_proxy_url(url)
-        resp = self.session.patch(
-            url,
-            json=json,
-            timeout=self.timeout,
-        )
-        resp.raise_for_status()
-        return resp
-
-    def post(self, url, json):
-        """Use the predefined request self.session to make a POST request"""
-        url = self._overwrite_proxy_url(url)
-        resp = self.session.post(
-            url,
-            json=json,
-            timeout=self.timeout,
-        )
-        resp.raise_for_status()
-        return resp
 
     def get_workspace_lock(self):
         """Return a WorkspaceLock named tuple with the workspace lock state
